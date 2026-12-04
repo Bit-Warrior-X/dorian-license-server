@@ -3,7 +3,8 @@
 Status: implemented, v2.0 (Nov 2026)
 Code: `dorian-back-end/internal/store/orders.go`, `internal/api/orders.go`, `order_pricing.go`, `order_provision.go`, `license_lifecycle.go`; UI under **Billing → Orders** and **Billing → Licensing**.
 Longer-term design (packages, SKUs, signed entitlement bundles): [LICENSE_LOGIC_FUTURE.md](LICENSE_LOGIC_FUTURE.md).  
-Edge follow-up (Angelos / Sparta / Athens): [EDGE_LICENSE_WORK.md](EDGE_LICENSE_WORK.md).
+Edge follow-up (Angelos / Sparta / Athens): [EDGE_LICENSE_WORK.md](EDGE_LICENSE_WORK.md).  
+Multi-file model on one edge: [EDGE_COMPONENT_LICENSES.md](EDGE_COMPONENT_LICENSES.md).
 
 ---
 
@@ -84,7 +85,7 @@ One row per protected object in `licenses` (unique on scope + target):
 | renewal_order_id | open renewal order, if any |
 | cancel_at_period_end | customer asked not to renew (JSON `cancelAtPeriodEnd`) |
 
-The edge's own license file (deployed by Angelos) keeps working as before: its `license_type` and expiry are synced from the license row on creation, upgrade and renewal.
+The edge's own license file (deployed by Angelos) keeps working as before: its `license_type` and expiry are synced from the license row on creation, upgrade and renewal. Expiry in the signed file is the paid **period end**; the edge applies its own 14-day `past_due` grace. After setup the panel also calls `POST /API/license/deploy` and installs per-site files via `POST /API/license/sites` (see [PANEL_EDGE_LICENSE_INTEGRATION.md](../PANEL_EDGE_LICENSE_INTEGRATION.md)).
 
 ### 5.1 Status timeline (hourly worker)
 

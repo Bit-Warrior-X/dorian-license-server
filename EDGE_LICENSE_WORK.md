@@ -2,6 +2,7 @@
 
 Status: guidance for Angelos / Sparta / Athens teams  
 Panel status: order model is live (see [LICENSE_LOGIC.md](LICENSE_LOGIC.md))  
+**Component license files (multi-file per edge):** [EDGE_COMPONENT_LICENSES.md](EDGE_COMPONENT_LICENSES.md)  
 Longer design: [LICENSE_LOGIC_FUTURE.md](LICENSE_LOGIC_FUTURE.md)
 
 ---
@@ -13,7 +14,7 @@ Today the **panel + API** enforce licensing:
 | Layer | Behaviour today |
 |---|---|
 | Control plane | Customers cannot create edges/sites outside orders (402). L4/L7 config and Sparta/Athens start-stop are gated by edge license kind. Expired / cancelled → config locked (423). |
-| Deploy | On order approve / renew / L4 upgrade, the panel still asks the license server for a classic `license.lic` (`license_type` = `l4` / `l7` / `unified`, expiry = period end) and Angelos deploys it as today. |
+| Deploy | On order approve / renew / L4 upgrade, the panel mints classic `license.lic` (expiry = **period end**, no +14 in the file) via the license server, then prefers `POST /API/license/deploy`. Site place/renew/cancel uses `POST|DELETE /API/license/sites`. See [PANEL_EDGE_LICENSE_INTEGRATION.md](../PANEL_EDGE_LICENSE_INTEGRATION.md). |
 | Edge runtime | Angelos, Sparta and Athens **do not yet know** about order licenses, cancel-at-period-end, or site licenses. They keep running with the last deployed license file and last config. |
 
 So: **billing and panel gating are done**. Edge-side work is about making the host enforce the same rules when the panel is offline, and about the single-platform signing key.

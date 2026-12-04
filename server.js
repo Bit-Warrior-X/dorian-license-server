@@ -9,6 +9,11 @@ const os = require("os");
 const YAML = require("yamljs");
 const swaggerUi = require("swagger-ui-express");
 const Ajv = require("ajv");
+const {
+  mintEdgeBundle,
+  mintSiteToken,
+  expUnixFromExpireDate,
+} = require("./lib/mint_entitlement");
 
 const app = express();
 app.use(express.json());
@@ -486,6 +491,40 @@ function parseMachineIdFromLicensePath(licenseFilePath) {
     return parts[idx + 1];
   }
   throw new Error("could not parse machine_id from license path");
+}
+
+/** Attach signed dorian.v2 edge/node/(sparta|athens) tokens for Angelos /API/license/deploy. */
+function attachDorianV2Bundle(responsePayload, { privateKey, machineId, licenseType, expireDateIso, logContext }) {
+  try {
+    const expUnix = expUnixFromExpireDate(expireDateIso);
+    const bundle = mintEdgeBundle({
+      privateKeyPem: privateKey,
+      machineId,
+      licenseType,
+      expUnix,
+    });
+    responsePayload.format = bundle.format;
+    responsePayload.edge = bundle.edge;
+    responsePayload.components = bundle.components;
+    responsePayload.bridge_license = responsePayload.license || "";
+    responsePayload.bridge_license_encoding = "plain";
+    if (logContext?.reqId) {
+      deployLog("info", logContext.reqId, "minted dorian.v2 edge bundle", {
+        machineId,
+        licenseType,
+        expUnix,
+        components: Object.keys(bundle.components || {}),
+      });
+    }
+  } catch (e) {
+    if (logContext?.reqId) {
+      deployLog("error", logContext.reqId, `dorian.v2 mint failed: ${e.message}`, {
+        machineId,
+        licenseType,
+      });
+    }
+  }
+  return responsePayload;
 }
 
 async function getLatestDorianVersionRow() {
@@ -1240,26 +1279,32 @@ app.post("/upgrade_license", async (req, res) => {
     });
 
     const defaultDescription = "License upgraded and pushed (deploy.sh --license-only)";
-    const responsePayload = {
-      description: serviceDeployWarning || defaultDescription,
-      license_type: lt,
-      version: versionRow.version,
-      expire_date: expireDateIso,
-      uuid: rowUuid,
-      machine_id: machineId,
-      remote_dir: remoteDir,
-      deploy_mode: effectiveDeployMode,
-      remote_deploy_flag: remoteDeployFlag,
-      uploaded_files: upgradeLicenseFiles.map((f) => path.basename(f)),
-      dorian_version: {
+    const responsePayload = attachDorianV2Bundle(
+      {
+        description: serviceDeployWarning || defaultDescription,
+        license_type: lt,
         version: versionRow.version,
-        full_name: versionRow.full_name,
-        uuid: versionRow.uuid,
+        expire_date: expireDateIso,
+        uuid: rowUuid,
+        machine_id: machineId,
+        // Classic bridge body (also aliased as bridge_license after mint).
+        license: licenseContent,
+        remote_dir: remoteDir,
+        deploy_mode: effectiveDeployMode,
+        remote_deploy_flag: remoteDeployFlag,
+        uploaded_files: upgradeLicenseFiles.map((f) => path.basename(f)),
+        dorian_version: {
+          version: versionRow.version,
+          full_name: versionRow.full_name,
+          uuid: versionRow.uuid,
+        },
+        ...(serviceDeployWarning ? { service_deploy_warning: serviceDeployWarning } : {}),
       },
-      ...(serviceDeployWarning ? { service_deploy_warning: serviceDeployWarning } : {}),
-    };
+      { privateKey, machineId, licenseType: lt, expireDateIso, logContext }
+    );
     deployLog("info", reqId, "upgrade_license success", {
       version: versionRow.version,
+      format: responsePayload.format || "classic",
     });
     return res.status(200).json(responsePayload);
   } catch (error) {
@@ -1781,35 +1826,40 @@ app.post("/create_server", async (req, res) => {
     const defaultDescription = deferGeodb
       ? "Server artifacts uploaded and remote deploy.sh completed (GeoIP downloading from 192.142.44.204 in background)"
       : "Server artifacts uploaded and remote deploy.sh completed";
-    const responsePayload = {
-      description: serviceDeployWarning || defaultDescription,
-      license_type: lt,
-      version: versionRow.version,
-      os: versionRow.os ?? null,
-      expire_date: expireDateIso,
-      uuid: rowUuid,
-      machine_id: machineId,
-      remote_dir: remoteDir,
-      deploy_mode: effectiveDeployMode,
-      remote_deploy_flag: remoteDeployFlag,
-      uploaded_files: createServerFiles.map((f) => path.basename(f)),
-      ...(deferGeodb
-        ? { geodb_install: "background", geodb_url: GEODB_DOWNLOAD_URL }
-        : {}),
-      dorian_version: {
+    const responsePayload = attachDorianV2Bundle(
+      {
+        description: serviceDeployWarning || defaultDescription,
+        license_type: lt,
         version: versionRow.version,
         os: versionRow.os ?? null,
-        full_name: versionRow.full_name,
-        uuid: versionRow.uuid,
+        expire_date: expireDateIso,
+        uuid: rowUuid,
+        machine_id: machineId,
+        license: licenseContent || "",
+        remote_dir: remoteDir,
+        deploy_mode: effectiveDeployMode,
+        remote_deploy_flag: remoteDeployFlag,
+        uploaded_files: createServerFiles.map((f) => path.basename(f)),
+        ...(deferGeodb
+          ? { geodb_install: "background", geodb_url: GEODB_DOWNLOAD_URL }
+          : {}),
+        dorian_version: {
+          version: versionRow.version,
+          os: versionRow.os ?? null,
+          full_name: versionRow.full_name,
+          uuid: versionRow.uuid,
+        },
+        ...(serviceDeployWarning ? { service_deploy_warning: serviceDeployWarning } : {}),
       },
-      ...(serviceDeployWarning ? { service_deploy_warning: serviceDeployWarning } : {}),
-    };
+      { privateKey, machineId, licenseType: lt, expireDateIso, logContext }
+    );
     deployLog("info", reqId, "create_server success; sending 200 JSON", {
       keys: Object.keys(responsePayload),
       machine_id: machineId,
       version: versionRow.version,
       expire_date: expireDateIso || null,
       dorian_version: versionRow.version,
+      format: responsePayload.format || "classic",
     });
     return res.status(200).json(responsePayload);
   } catch (error) {
@@ -1859,6 +1909,61 @@ app.post("/create_server", async (req, res) => {
       await fs.rm(workDir, { recursive: true, force: true }).catch(() => {});
     }
     await sshAuth?.close();
+  }
+});
+
+/**
+ * Mint a signed dorian.v2 site entitlement for panel POST /API/license/sites.
+ * Body: { token, site_id, license_kind, exp_unix? , expire_date? }
+ */
+app.post("/mint_site_entitlement", async (req, res) => {
+  const reqId = req._reqId;
+  const token = String(req.body?.token || "").trim();
+  const siteId = Number(req.body?.site_id);
+  const licenseKind = String(req.body?.license_kind || "SITE_OWN").trim().toUpperCase();
+  let expUnix = Number(req.body?.exp_unix);
+  if (!Number.isFinite(expUnix) || expUnix <= 0) {
+    expUnix = expUnixFromExpireDate(req.body?.expire_date);
+  }
+  if (!token) {
+    return res.status(400).json({ description: "token is required" });
+  }
+  if (!Number.isFinite(siteId) || siteId <= 0) {
+    return res.status(400).json({ description: "site_id is required" });
+  }
+  if (licenseKind !== "SITE_OWN" && licenseKind !== "SITE_PLATFORM") {
+    return res.status(400).json({ description: "license_kind must be SITE_OWN or SITE_PLATFORM" });
+  }
+  try {
+    const [rows] = await dbPool.execute(
+      "SELECT machine_id, private_key FROM license WHERE token = ? ORDER BY id DESC LIMIT 1",
+      [token]
+    );
+    if (!rows.length || !rows[0].private_key) {
+      deployLog("warn", reqId, "mint_site_entitlement: token not found or missing private_key");
+      return res.status(404).json({ description: "edge license record not found for token" });
+    }
+    const machineId = rows[0].machine_id;
+    const privateKey = rows[0].private_key;
+    const license = mintSiteToken({
+      privateKeyPem: privateKey,
+      machineId,
+      siteId,
+      licenseKind,
+      expUnix,
+    });
+    deployLog("info", reqId, "mint_site_entitlement ok", { siteId, licenseKind, expUnix, machineId });
+    return res.status(200).json({
+      format: "dorian.v2",
+      site_id: siteId,
+      license_kind: licenseKind,
+      machine_id: machineId,
+      exp_unix: expUnix,
+      license,
+    });
+  } catch (e) {
+    deployLog("error", reqId, `mint_site_entitlement failed: ${e.message}`);
+    return res.status(500).json({ description: "mint_site_entitlement failed", message: e.message });
   }
 });
 
