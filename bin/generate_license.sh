@@ -102,6 +102,9 @@ if [[ -n "$MACHINE_ID_ARG" ]]; then
 else
   FETCHED_REMOTE=1
   [[ -n "$IP" && -n "$USER" && -n "$SSH_PORT" ]] || fail "without --machine_id, --ip, --user, and --ssh_port are required"
+  [[ "$IP" != -* && "$IP" =~ ^[A-Za-z0-9.:-]+$ ]] || fail "invalid --ip value"
+  [[ "$USER" != -* && "$USER" =~ ^[A-Za-z_][A-Za-z0-9_.-]{0,31}$ ]] || fail "invalid --user value"
+  [[ "$SSH_PORT" =~ ^[0-9]{1,5}$ ]] || fail "invalid --ssh_port value"
   [[ -n "$PASS" || -n "$KEY_FILE" ]] || fail "without --machine_id, --pass or --key_file is required"
   [[ -z "$KEY_FILE" || -f "$KEY_FILE" ]] || fail "SSH key file not found: ${KEY_FILE}"
   [[ -x "$GET_REMOTE" || -f "$GET_REMOTE" ]] || fail "missing get_remote script: ${GET_REMOTE}"
