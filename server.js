@@ -1135,7 +1135,6 @@ async function insertGeneratedLicenseRow({
   name,
   ip,
   user,
-  pass,
   sshPort,
   machineId,
   licenseContent,
@@ -1152,7 +1151,7 @@ async function insertGeneratedLicenseRow({
       name,
       ip,
       user,
-      pass,
+      SSH_PASSWORD_NOT_STORED,
       Number(sshPort),
       machineId,
       licenseContent,
@@ -1164,10 +1163,17 @@ async function insertGeneratedLicenseRow({
   );
 }
 
-async function updateExistingLicenseConnection({ id, name, ip, user, pass, sshPort, token }) {
+/**
+ * SSH passwords are never read back from the license table: every request
+ * carries its own credentials from the panel, which stores them encrypted.
+ * The NOT NULL column is kept for schema compatibility but always written empty.
+ */
+const SSH_PASSWORD_NOT_STORED = "";
+
+async function updateExistingLicenseConnection({ id, name, ip, user, sshPort, token }) {
   await dbPool.execute(
     `UPDATE license SET name = ?, ip = ?, user = ?, password = ?, ssh_port = ?, token = ?, updated = CURRENT_TIMESTAMP WHERE id = ?`,
-    [name, ip, user, pass, Number(sshPort), token, id]
+    [name, ip, user, SSH_PASSWORD_NOT_STORED, Number(sshPort), token, id]
   );
 }
 
@@ -1198,7 +1204,7 @@ async function updateLicenseRowByIdGenerate({
       name,
       ip,
       user,
-      pass,
+      SSH_PASSWORD_NOT_STORED,
       Number(sshPort),
       machineId,
       licenseContent,
@@ -1574,7 +1580,7 @@ app.post("/upgrade_version", async (req, res) => {
       machineId = licRow.machine_id;
       await dbPool.execute(
         `UPDATE license SET name = ?, ip = ?, user = ?, password = ?, ssh_port = ?, updated = CURRENT_TIMESTAMP WHERE id = ?`,
-        [name, ip, user, pass || "", Number(ssh_port), licRow.id]
+        [name, ip, user, SSH_PASSWORD_NOT_STORED, Number(ssh_port), licRow.id]
       );
     }
 
@@ -1776,6 +1782,9 @@ app.post("/create_server", async (req, res) => {
     }
 
     let rowUuid;
+    // DB writes for the license row run only after the remote deploy succeeds,
+    // so a failed deploy never leaves a row (or a re-bound token) behind.
+    let persistLicenseRow = async () => {};
     let machineId;
     let licenseContent;
     let pubKey;
@@ -1829,25 +1838,31 @@ app.post("/create_server", async (req, res) => {
       privateKey = await fs.readFile(privateKeyPath, "utf8");
 
       rowUuid = crypto.randomUUID();
-      await insertGeneratedLicenseRow({
-        uuid: rowUuid,
-        name,
-        ip,
-        user,
-        pass: pass || "",
-        sshPort: ssh_port,
-        machineId,
-        licenseContent,
-        pubKey,
-        privateKey,
-        token,
-        durationDays,
-      });
-      await writeHistory(
-        rowUuid,
-        `${lt} license generated (feature=${ltConfig.feature}, duration=${durationDays}d) for machine_id=${machineId} ip=${ip}`
-      );
-      deployLog("info", reqId, `${lt} license row inserted`, { rowUuid, machineId });
+      const generatedUuid = rowUuid;
+      const generatedMachineId = machineId;
+      const generatedLicense = licenseContent;
+      const generatedPubKey = pubKey;
+      const generatedPrivateKey = privateKey;
+      persistLicenseRow = async () => {
+        await insertGeneratedLicenseRow({
+          uuid: generatedUuid,
+          name,
+          ip,
+          user,
+          sshPort: ssh_port,
+          machineId: generatedMachineId,
+          licenseContent: generatedLicense,
+          pubKey: generatedPubKey,
+          privateKey: generatedPrivateKey,
+          token,
+          durationDays,
+        });
+        await writeHistory(
+          generatedUuid,
+          `${lt} license generated (feature=${ltConfig.feature}, duration=${durationDays}d) for machine_id=${generatedMachineId} ip=${ip}`
+        );
+        deployLog("info", reqId, `${lt} license row inserted`, { rowUuid: generatedUuid, machineId: generatedMachineId });
+      };
 
       workDir = await fs.mkdtemp(path.join(os.tmpdir(), `deploy_license-${lt}-`));
     } else {
@@ -1881,22 +1896,25 @@ app.post("/create_server", async (req, res) => {
         });
       }
 
-      await updateExistingLicenseConnection({
-        id: row.id,
-        name,
-        ip,
-        user,
-        pass: pass || "",
-        sshPort: ssh_port,
-        token,
-      });
+      const reusedRowId = row.id;
+      const reusedUuid = rowUuid;
+      persistLicenseRow = async () => {
+        await updateExistingLicenseConnection({
+          id: reusedRowId,
+          name,
+          ip,
+          user,
+          sshPort: ssh_port,
+          token,
+        });
+        await writeHistory(reusedUuid, `${lt} license reused (license_string match) for ip=${ip}`);
+      };
 
       workDir = await fs.mkdtemp(path.join(os.tmpdir(), `deploy_license-${lt}-reuse-`));
       licenseFilePath = path.join(workDir, "license.lic");
       publicKeyPath = path.join(workDir, "server_public_key.pem");
       await fs.writeFile(licenseFilePath, licenseContent, "utf8");
       await fs.writeFile(publicKeyPath, pubKey, "utf8");
-      await writeHistory(rowUuid, `${lt} license reused (license_string match) for ip=${ip}`);
     }
 
     let versionRow;
@@ -1988,6 +2006,19 @@ app.post("/create_server", async (req, res) => {
         warning: serviceDeployWarning,
         exitCode: remoteErr.code,
       });
+    }
+
+    try {
+      await persistLicenseRow();
+    } catch (dbErr) {
+      // The edge already has its license; without the row the panel cannot renew it.
+      deployLog("error", reqId, "DEPLOYED BUT LICENSE ROW NOT SAVED: fix the DB and re-run create_server", {
+        message: dbErr.message,
+        rowUuid,
+        machineId,
+        licenseFile: licenseFilePath,
+      });
+      throw dbErr;
     }
 
     if (deferGeodb) {
