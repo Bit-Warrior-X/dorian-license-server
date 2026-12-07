@@ -82,6 +82,8 @@ cp .env.example .env
 | Variable      | Default     | Description                                  |
 | ------------- | ----------- | -------------------------------------------- |
 | `PORT`        | `9090`      | HTTP listen port                             |
+| `HOST`        | (unset = all interfaces) | Bind address, e.g. `127.0.0.1` when the panel runs on the same host |
+| `LICENSE_SERVER_API_KEY` | (unset) | Shared secret. When set, every route except `GET /health` (including `/docs`) requires header `X-Dorian-Api-Key: <value>`, else `401`. When unset the API is **unauthenticated** and a loud warning is logged at startup. The panel must send the same value. |
 | `DB_HOST`     | `127.0.0.1` | MySQL host                                   |
 | `DB_PORT`     | `3306`      | MySQL port                                   |
 | `DB_USER`     | `root`      | MySQL user                                   |
@@ -112,6 +114,22 @@ line (also written under `/var/dorian/logs`), for example:
 
 Swagger UI is served at `http://<host>:<port>/docs` and a basic liveness
 check at `http://<host>:<port>/health`.
+
+### Authentication
+
+Set `LICENSE_SERVER_API_KEY` to a long random value (e.g. `openssl rand -hex 32`)
+and configure the panel to send it as `X-Dorian-Api-Key`. With the key set,
+`/docs` also requires the header (use a browser header extension or curl). Without
+the key every caller that can reach the port can deploy to hosts and mint licenses,
+so also bind to `HOST=127.0.0.1` or firewall the port.
+
+### Input validation
+
+`user` must match `^[a-z_][a-z0-9_.-]{0,31}$` (case-insensitive), `ip` must be an
+IPv4/IPv6 address or a hostname of `[A-Za-z0-9.-]` not starting with `-`, and
+`ssh_port` an integer 1-65535 (number or numeric string). `create_server` and
+`upgrade_license` accept an optional `os` (matches `versions.os`) to choose the
+newest build for that OS; the newest build is chosen by semantic version.
 
 ---
 
@@ -258,11 +276,11 @@ target (no license regeneration).
 
 ### `GET /health`
 
-Returns `{"status":"ok"}`.
+Returns `{"status":"ok"}`. Never requires the API key.
 
 ### `GET /docs`
 
-Swagger UI rendered from `openapi.yaml`.
+Swagger UI rendered from `openapi.yaml`. Requires `X-Dorian-Api-Key` when `LICENSE_SERVER_API_KEY` is set.
 
 ---
 
@@ -313,7 +331,7 @@ deploy_license/
      row. Returns `404` if no match.
 4. Build `license.tar.gz` containing the license artifacts.
 5. `scp` the Dorian tarball, `license.tar.gz`, and `deploy.sh` into
-   `/tmp/dorian_deploy_<token>/` on the target (GeoIP is **not** SCP'd; the
+   `/tmp/dorian_deploy_<token>_<req_id>/` (unique per run) on the target (GeoIP is **not** SCP'd; the
    target downloads it from `GEODB_DOWNLOAD_URL` / `192.142.44.204` in a
    background step when needed).
 6. Run `bash deploy.sh --<mode>` remotely (with `GEODB_DEFER=1` on the hot

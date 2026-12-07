@@ -3,6 +3,7 @@ const express = require("express");
 const mysql = require("mysql2/promise");
 const { spawn } = require("child_process");
 const crypto = require("crypto");
+const net = require("net");
 const fs = require("fs/promises");
 const path = require("path");
 const os = require("os");
@@ -16,7 +17,6 @@ const {
 } = require("./lib/mint_entitlement");
 
 const app = express();
-app.use(express.json());
 
 app.use((req, res, next) => {
   req._reqId = crypto.randomUUID();
@@ -29,7 +29,37 @@ app.use((req, res, next) => {
   next();
 });
 
+/**
+ * Shared-secret API auth. When LICENSE_SERVER_API_KEY is set, every route except
+ * GET /health (including /docs) requires header X-Dorian-Api-Key to match it.
+ * When unset, requests are allowed (backward compatibility) and a warning is logged at startup.
+ */
+const API_KEY = String(process.env.LICENSE_SERVER_API_KEY || "");
+const API_KEY_DIGEST = API_KEY ? crypto.createHash("sha256").update(API_KEY, "utf8").digest() : null;
+
+function apiKeyMatches(supplied) {
+  if (!API_KEY_DIGEST || typeof supplied !== "string" || supplied === "") return false;
+  // Compare fixed-length digests so timingSafeEqual never sees differing lengths.
+  const got = crypto.createHash("sha256").update(supplied, "utf8").digest();
+  return crypto.timingSafeEqual(got, API_KEY_DIGEST);
+}
+
+app.use((req, res, next) => {
+  if (!API_KEY_DIGEST) return next();
+  if (req.method === "GET" && req.path === "/health") return next();
+  if (apiKeyMatches(req.get("X-Dorian-Api-Key"))) return next();
+  deployLog("warn", req._reqId, "rejected request: missing or invalid X-Dorian-Api-Key", {
+    event: "auth_failed",
+    remote: req.socket?.remoteAddress || null,
+  });
+  return res.status(401).json({ code: 4010, description: "unauthorized", message: "missing or invalid X-Dorian-Api-Key" });
+});
+
+// Parse JSON only after auth so unauthenticated callers cannot make us buffer bodies.
+app.use(express.json());
+
 const PORT = Number(process.env.PORT || 9090);
+const HOST = String(process.env.HOST || "").trim();
 const LOG_DIR = process.env.LOG_DIR
   ? path.resolve(process.env.LOG_DIR)
   : "/var/dorian/logs";
@@ -187,6 +217,56 @@ function argvForLog(cmd, args) {
 
 const ajv = new Ajv({ allErrors: true, removeAdditional: true });
 
+/**
+ * Values that end up in `user@host` for ssh/scp argv and in bin/*.sh. They must never
+ * start with '-' (ssh option injection) and must not carry shell/ssh metacharacters.
+ */
+const SSH_USER_RE = /^[a-z_][a-z0-9_.-]{0,31}$/i;
+const SSH_HOSTNAME_RE = /^[A-Za-z0-9.-]{1,253}$/;
+
+function isValidSshHost(value) {
+  const v = String(value ?? "");
+  if (!v || v.startsWith("-")) return false;
+  if (net.isIP(v)) return true;
+  return SSH_HOSTNAME_RE.test(v);
+}
+
+function isValidSshPortString(value) {
+  if (!/^[0-9]{1,5}$/.test(String(value))) return false;
+  const n = Number(value);
+  return Number.isInteger(n) && n >= 1 && n <= 65535;
+}
+
+ajv.addFormat("ssh_user", { type: "string", validate: (v) => SSH_USER_RE.test(v) });
+ajv.addFormat("ssh_host", { type: "string", validate: isValidSshHost });
+ajv.addFormat("ssh_port_string", { type: "string", validate: isValidSshPortString });
+
+const SSH_TARGET_PROPS = {
+  ip: { type: "string", minLength: 1, maxLength: 253, format: "ssh_host" },
+  user: { type: "string", minLength: 1, maxLength: 32, format: "ssh_user" },
+  ssh_port: {
+    anyOf: [
+      { type: "integer", minimum: 1, maximum: 65535 },
+      { type: "string", format: "ssh_port_string" },
+    ],
+  },
+};
+
+/** `user@host` for ssh; IPv6 literals are bracketed for scp (`user@[::1]:/path`). */
+function sshDestination(user, ip) {
+  return `${user}@${ip}`;
+}
+
+function scpDestination(user, ip, remotePath) {
+  const host = net.isIPv6(String(ip)) ? `[${ip}]` : ip;
+  return `${user}@${host}:${remotePath}`;
+}
+
+/** POSIX single-quote a value for a remote `sh -c` command string. */
+function shellQuote(value) {
+  return `'${String(value).replace(/'/g, `'\\''`)}'`;
+}
+
 const dbPool = mysql.createPool({
   host: process.env.DB_HOST || "127.0.0.1",
   port: Number(process.env.DB_PORT || 3306),
@@ -205,11 +285,9 @@ const validateCreateServer = ajv.compile({
   additionalProperties: false,
   properties: {
     name: { type: "string", minLength: 1 },
-    ip: { type: "string", minLength: 1 },
-    user: { type: "string", minLength: 1 },
+    ...SSH_TARGET_PROPS,
     pass: { type: "string" },
     ssh_key: { type: "string" },
-    ssh_port: { anyOf: [{ type: "string", minLength: 1 }, { type: "number" }] },
     license_type: { type: "string", minLength: 1 },
     license_string: { type: "string" },
     token: { type: "string", minLength: 1 },
@@ -217,6 +295,7 @@ const validateCreateServer = ajv.compile({
     version_uuid: { type: "string", minLength: 1 },
     duration_days: { type: "integer", minimum: 1, maximum: 3650 },
     billing_period: { type: "string", enum: ["monthly", "annual"] },
+    os: { type: "string", minLength: 1, maxLength: 64 },
   },
 });
 
@@ -226,11 +305,9 @@ const validateUpgradeVersion = ajv.compile({
   additionalProperties: false,
   properties: {
     name: { type: "string", minLength: 1 },
-    ip: { type: "string", minLength: 1 },
-    user: { type: "string", minLength: 1 },
+    ...SSH_TARGET_PROPS,
     pass: { type: "string" },
     ssh_key: { type: "string" },
-    ssh_port: { anyOf: [{ type: "string", minLength: 1 }, { type: "number" }] },
     token: { type: "string", minLength: 1 },
     version_uuid: { type: "string", minLength: 1 },
     license_type: { type: "string", minLength: 1 },
@@ -243,15 +320,14 @@ const validateUpgradeLicense = ajv.compile({
   additionalProperties: false,
   properties: {
     name: { type: "string", minLength: 1 },
-    ip: { type: "string", minLength: 1 },
-    user: { type: "string", minLength: 1 },
+    ...SSH_TARGET_PROPS,
     pass: { type: "string" },
     ssh_key: { type: "string" },
-    ssh_port: { anyOf: [{ type: "string", minLength: 1 }, { type: "number" }] },
     token: { type: "string", minLength: 1 },
     license_type: { type: "string", minLength: 1 },
     duration_days: { type: "integer", minimum: 1, maximum: 3650 },
     billing_period: { type: "string", enum: ["monthly", "annual"] },
+    os: { type: "string", minLength: 1, maxLength: 64 },
   },
 });
 
@@ -527,19 +603,78 @@ function attachDorianV2Bundle(responsePayload, { privateKey, machineId, licenseT
   return responsePayload;
 }
 
-async function getLatestDorianVersionRow() {
-  const [rows] = await dbPool.execute(
-    "SELECT uuid, version, os, full_name, path FROM versions ORDER BY updated DESC, id DESC LIMIT 1"
-  );
-  if (!rows.length || !rows[0].path) {
-    const err = new Error("no dorian product path found in versions table");
+/** Split "v1.10.2-rc1" into numeric parts [1,10,2] and a pre-release tail "rc1". */
+function parseVersionForSort(v) {
+  const text = String(v ?? "").trim().replace(/^v/i, "");
+  const m = text.match(/^(\d+(?:\.\d+)*)(?:[-+~_.]?(.*))?$/);
+  if (!m) return null;
+  return { nums: m[1].split(".").map((x) => Number(x)), pre: m[2] || "" };
+}
+
+/** Semantic-ish compare; unparseable versions sort below parseable ones. Returns <0, 0, >0. */
+function compareVersions(a, b) {
+  const pa = parseVersionForSort(a);
+  const pb = parseVersionForSort(b);
+  if (!pa || !pb) return (pa ? 1 : 0) - (pb ? 1 : 0);
+  const len = Math.max(pa.nums.length, pb.nums.length);
+  for (let i = 0; i < len; i++) {
+    const d = (pa.nums[i] || 0) - (pb.nums[i] || 0);
+    if (d !== 0) return d;
+  }
+  // A release (no tail) outranks a pre-release of the same numbers.
+  if (!pa.pre && pb.pre) return 1;
+  if (pa.pre && !pb.pre) return -1;
+  return pa.pre.localeCompare(pb.pre, undefined, { numeric: true });
+}
+
+function rowTimeMs(row) {
+  const t = row.updated instanceof Date ? row.updated.getTime() : Date.parse(String(row.updated ?? ""));
+  return Number.isFinite(t) ? t : 0;
+}
+
+/**
+ * Newest deployable product row. When `targetOs` is known only that OS is considered.
+ * Ordered by semantic version, then `updated`, then id.
+ */
+async function getLatestDorianVersionRow(targetOs = null) {
+  const osFilter = String(targetOs ?? "").trim();
+  const [rows] = osFilter
+    ? await dbPool.execute(
+        "SELECT id, uuid, version, os, full_name, path, updated FROM versions WHERE os = ? AND path IS NOT NULL AND path <> ''",
+        [osFilter]
+      )
+    : await dbPool.execute(
+        "SELECT id, uuid, version, os, full_name, path, updated FROM versions WHERE path IS NOT NULL AND path <> ''"
+      );
+  if (!rows.length) {
+    const err = new Error(
+      osFilter
+        ? `no dorian product path found in versions table for os=${osFilter}`
+        : "no dorian product path found in versions table"
+    );
     err.code = "NO_VERSION";
     throw err;
   }
-  return rows[0];
+  const sorted = [...rows].sort(
+    (a, b) =>
+      compareVersions(b.version, a.version) ||
+      rowTimeMs(b) - rowTimeMs(a) ||
+      Number(b.id) - Number(a.id)
+  );
+  if (!osFilter) {
+    const oses = new Set(rows.map((r) => r.os ?? ""));
+    if (oses.size > 1) {
+      deployLog("warn", null, "getLatestDorianVersionRow: target os unknown and versions table has several OS builds; pass os or version_uuid", {
+        oses: [...oses],
+        picked: { uuid: sorted[0].uuid, version: sorted[0].version, os: sorted[0].os ?? null },
+      });
+    }
+  }
+  const { uuid, version, os: rowOs, full_name, path: rowPath } = sorted[0];
+  return { uuid, version, os: rowOs, full_name, path: rowPath };
 }
 
-async function resolveDorianVersionRow(versionUuid) {
+async function resolveDorianVersionRow(versionUuid, targetOs = null) {
   const id = String(versionUuid || "").trim();
   if (id) {
     const [rows] = await dbPool.execute(
@@ -553,13 +688,37 @@ async function resolveDorianVersionRow(versionUuid) {
     }
     return rows[0];
   }
-  return getLatestDorianVersionRow();
+  return getLatestDorianVersionRow(targetOs);
 }
 
 function safeRemoteTokenSegment(token) {
   return String(token)
     .replace(/[^a-zA-Z0-9_-]/g, "_")
     .slice(0, 64);
+}
+
+/**
+ * Unique remote staging dir per run: /tmp/dorian_deploy_<token>_<run>. deploy.sh rm -rf's its own
+ * dir on success (it matches /tmp/dorian_deploy_*), so concurrent runs for one token must not share it.
+ */
+function remoteDeployDir(token, reqId) {
+  const run = String(reqId || crypto.randomUUID()).replace(/[^a-zA-Z0-9-]/g, "").slice(0, 36) || crypto.randomUUID();
+  return `${REMOTE_DEPLOY_PREFIX}_${safeRemoteTokenSegment(token)}_${run}`;
+}
+
+/** Best-effort removal of a failed run's staging dir (deploy.sh only removes it on success). */
+async function removeRemoteDeployDir({ ip, user, auth, sshPort, remoteDir, logContext }) {
+  if (!remoteDir || !remoteDir.startsWith(`${REMOTE_DEPLOY_PREFIX}_`)) return;
+  try {
+    await runSsh(
+      auth,
+      "ssh",
+      [...SSH_OPTS, "-p", String(sshPort), "--", sshDestination(user, ip), `rm -rf -- ${shellQuote(remoteDir)}`],
+      { logContext: { ...logContext, step: "ssh_cleanup_failed_staging" } }
+    );
+  } catch (e) {
+    deployLog("warn", logContext?.reqId, `could not remove remote staging dir ${remoteDir}: ${e.message}`);
+  }
 }
 
 const SSH_OPTS = [
@@ -631,8 +790,9 @@ async function ensureRemoteDir({ ip, user, auth, sshPort, remoteDir, logContext 
       ...SSH_OPTS,
       "-p",
       String(sshPort),
-      `${user}@${ip}`,
-      `mkdir -p -- ${JSON.stringify(remoteDir)}`,
+      "--",
+      sshDestination(user, ip),
+      `mkdir -p -- ${shellQuote(remoteDir)}`,
     ],
     { logContext: { ...logContext, step: "ssh_mkdir" } }
   );
@@ -640,7 +800,7 @@ async function ensureRemoteDir({ ip, user, auth, sshPort, remoteDir, logContext 
 
 /** Reuse of remoteDir (e.g. upgrade_version) leaves prior dorian-*.tar.gz; deploy.sh requires exactly one match. */
 async function removeRemoteDorianTarballs({ ip, user, auth, sshPort, remoteDir, logContext }) {
-  const cmd = `cd -- ${JSON.stringify(remoteDir)} && rm -f dorian-ddos-firewall-*.tar.gz`;
+  const cmd = `cd -- ${shellQuote(remoteDir)} && rm -f dorian-ddos-firewall-*.tar.gz`;
   await runSsh(
     auth,
     "ssh",
@@ -648,7 +808,8 @@ async function removeRemoteDorianTarballs({ ip, user, auth, sshPort, remoteDir, 
       ...SSH_OPTS,
       "-p",
       String(sshPort),
-      `${user}@${ip}`,
+      "--",
+      sshDestination(user, ip),
       cmd,
     ],
     { logContext: { ...logContext, step: "ssh_rm_old_dorian_tarballs" } }
@@ -659,7 +820,7 @@ async function scpFilesToRemote({ ip, user, auth, sshPort, localFiles, remoteDir
   if (!localFiles.length) {
     return;
   }
-  const dest = `${user}@${ip}:${remoteDir}/`;
+  const dest = scpDestination(user, ip, `${remoteDir}/`);
   const fileMeta = [];
   for (const f of localFiles) {
     try {
@@ -672,7 +833,7 @@ async function scpFilesToRemote({ ip, user, auth, sshPort, localFiles, remoteDir
   await runSsh(
     auth,
     "scp",
-    [...SSH_OPTS, "-P", String(sshPort), ...localFiles, dest],
+    [...SSH_OPTS, "-P", String(sshPort), "--", ...localFiles, dest],
     {
       logContext: {
         ...logContext,
@@ -695,7 +856,8 @@ async function remoteGeodbInstalled({ ip, user, auth, sshPort, logContext }) {
         ...SSH_OPTS,
         "-p",
         String(sshPort),
-        `${user}@${ip}`,
+        "--",
+        sshDestination(user, ip),
         "find /usr/local/share/dorian/athens/nginx/lua/geoip2 -type f -name '*.mmdb' 2>/dev/null | head -1 | grep -q .",
       ],
       { logContext: { ...logContext, step: "ssh_check_geodb" } }
@@ -772,15 +934,15 @@ async function installRemoteGeodbWithAuth({ ip, user, auth, sshPort, logContext 
   }
   const geoDir = "/usr/local/share/dorian/athens/nginx/lua/geoip2";
   const remoteTar = "/tmp/dbip-full-2026-02.mmdb.tar.gz";
-  const urlJson = JSON.stringify(GEODB_DOWNLOAD_URL);
+  const urlQuoted = shellQuote(GEODB_DOWNLOAD_URL);
   const remoteShell = [
-    `mkdir -p -- ${JSON.stringify(geoDir)}`,
-    `if command -v curl >/dev/null 2>&1; then curl -fsSL --connect-timeout 20 --retry 3 -o ${JSON.stringify(remoteTar)} ${urlJson}; ` +
-      `elif command -v wget >/dev/null 2>&1; then wget -q -O ${JSON.stringify(remoteTar)} ${urlJson}; ` +
+    `mkdir -p -- ${shellQuote(geoDir)}`,
+    `if command -v curl >/dev/null 2>&1; then curl -fsSL --connect-timeout 20 --retry 3 -o ${shellQuote(remoteTar)} ${urlQuoted}; ` +
+      `elif command -v wget >/dev/null 2>&1; then wget -q -O ${shellQuote(remoteTar)} ${urlQuoted}; ` +
       `else echo "curl/wget required to download GeoIP" >&2; exit 1; fi`,
-    `tar -xzf ${JSON.stringify(remoteTar)} -C ${JSON.stringify(geoDir)}`,
-    `rm -f -- ${JSON.stringify(remoteTar)}`,
-    `echo "geodb_ok files=$(find ${JSON.stringify(geoDir)} -name '*.mmdb' | wc -l)"`,
+    `tar -xzf ${shellQuote(remoteTar)} -C ${shellQuote(geoDir)}`,
+    `rm -f -- ${shellQuote(remoteTar)}`,
+    `echo "geodb_ok files=$(find ${shellQuote(geoDir)} -name '*.mmdb' | wc -l)"`,
   ].join(" && ");
   await runSsh(
     auth,
@@ -789,7 +951,8 @@ async function installRemoteGeodbWithAuth({ ip, user, auth, sshPort, logContext 
       ...SSH_OPTS,
       "-p",
       String(sshPort),
-      `${user}@${ip}`,
+      "--",
+      sshDestination(user, ip),
       remoteShell,
     ],
     {
@@ -889,13 +1052,13 @@ function deployModeToRemoteFlag(deployMode) {
 async function runRemoteDeployScript({ ip, user, auth, sshPort, remoteDir, deployFlag, env = {}, logContext }) {
   const envPrefix = Object.entries(env)
     .filter(([, v]) => v != null && v !== "")
-    .map(([k, v]) => `${k}=${JSON.stringify(String(v))}`)
+    .map(([k, v]) => `${k}=${shellQuote(v)}`)
     .join(" ");
-  const remoteShell = `cd -- ${JSON.stringify(remoteDir)} && ${envPrefix ? `${envPrefix} ` : ""}bash deploy.sh ${deployFlag}`;
+  const remoteShell = `cd -- ${shellQuote(remoteDir)} && ${envPrefix ? `${envPrefix} ` : ""}bash deploy.sh ${deployFlag}`;
   const result = await runSsh(
     auth,
     "ssh",
-    [...SSH_OPTS, "-p", String(sshPort), `${user}@${ip}`, remoteShell],
+    [...SSH_OPTS, "-p", String(sshPort), "--", sshDestination(user, ip), remoteShell],
     {
       logContext: {
         ...logContext,
@@ -972,7 +1135,6 @@ async function insertGeneratedLicenseRow({
   name,
   ip,
   user,
-  pass,
   sshPort,
   machineId,
   licenseContent,
@@ -989,7 +1151,7 @@ async function insertGeneratedLicenseRow({
       name,
       ip,
       user,
-      pass,
+      SSH_PASSWORD_NOT_STORED,
       Number(sshPort),
       machineId,
       licenseContent,
@@ -1001,19 +1163,26 @@ async function insertGeneratedLicenseRow({
   );
 }
 
-async function updateExistingLicenseConnection({ id, name, ip, user, pass, sshPort, token }) {
+/**
+ * SSH passwords are never read back from the license table: every request
+ * carries its own credentials from the panel, which stores them encrypted.
+ * The NOT NULL column is kept for schema compatibility but always written empty.
+ */
+const SSH_PASSWORD_NOT_STORED = "";
+
+async function updateExistingLicenseConnection({ id, name, ip, user, sshPort, token }) {
   await dbPool.execute(
     `UPDATE license SET name = ?, ip = ?, user = ?, password = ?, ssh_port = ?, token = ?, updated = CURRENT_TIMESTAMP WHERE id = ?`,
-    [name, ip, user, pass, Number(sshPort), token, id]
+    [name, ip, user, SSH_PASSWORD_NOT_STORED, Number(sshPort), token, id]
   );
 }
 
 /**
- * Replace license material for an existing deployment token (same uuid row).
+ * Replace license material for an existing deployment token (newest row for the token, by id).
  * Used by POST /upgrade_license after generating a new tier-bound license on the host.
  */
-async function updateLicenseRowByTokenGenerate({
-  token,
+async function updateLicenseRowByIdGenerate({
+  id,
   name,
   ip,
   user,
@@ -1030,19 +1199,19 @@ async function updateLicenseRowByTokenGenerate({
      machine_id = ?, license = ?, pub_key = ?, private_key = ?,
      expire_date = DATE_ADD(UTC_TIMESTAMP(), INTERVAL ? DAY),
      updated = CURRENT_TIMESTAMP
-     WHERE token = ?`,
+     WHERE id = ?`,
     [
       name,
       ip,
       user,
-      pass,
+      SSH_PASSWORD_NOT_STORED,
       Number(sshPort),
       machineId,
       licenseContent,
       pubKey,
       privateKey,
       Number(durationDays),
-      token,
+      id,
     ]
   );
   if (!result || result.affectedRows === 0) {
@@ -1077,10 +1246,11 @@ app.post("/upgrade_license", async (req, res) => {
 
   let workDir;
   let sshAuth;
+  let stagedRemoteDir = null;
   try {
     sshAuth = await openSshAuth(req.body);
     const [licRows] = await dbPool.execute(
-      "SELECT uuid, machine_id FROM license WHERE token = ? LIMIT 1",
+      "SELECT id, uuid, machine_id FROM license WHERE token = ? ORDER BY id DESC LIMIT 1",
       [token]
     );
     if (!licRows.length) {
@@ -1088,6 +1258,7 @@ app.post("/upgrade_license", async (req, res) => {
       return res.status(404).json({ description: "no license row for this deployment token" });
     }
     const rowUuid = licRows[0].uuid;
+    const rowId = licRows[0].id;
 
     try {
       await fs.access(MACHINE_ID_BIN);
@@ -1164,30 +1335,11 @@ app.post("/upgrade_license", async (req, res) => {
     const pubKey = await fs.readFile(publicKeyPath, "utf8");
     const privateKey = await fs.readFile(privateKeyPath, "utf8");
 
-    await updateLicenseRowByTokenGenerate({
-      token,
-      name,
-      ip,
-      user,
-      pass: pass || "",
-      sshPort: ssh_port,
-      machineId,
-      licenseContent,
-      pubKey,
-      privateKey,
-      durationDays,
-    });
-    await writeHistory(
-      rowUuid,
-      `${lt} license upgraded (feature=${ltConfig.feature}, duration=${durationDays}d) for machine_id=${machineId} ip=${ip}`
-    );
-    deployLog("info", reqId, "upgrade_license DB row updated", { rowUuid, machineId });
-
     workDir = await fs.mkdtemp(path.join(os.tmpdir(), `deploy_license-upgrade-lic-${lt}-`));
 
     let versionRow;
     try {
-      versionRow = await getLatestDorianVersionRow();
+      versionRow = await getLatestDorianVersionRow(req.body.os);
     } catch (e) {
       if (e.code === "NO_VERSION") {
         return res.status(500).json({ code: 5000, description: e.message });
@@ -1215,7 +1367,7 @@ app.post("/upgrade_license", async (req, res) => {
       logContext,
     });
 
-    const remoteDir = `${REMOTE_DEPLOY_PREFIX}_${safeRemoteTokenSegment(token)}`;
+    const remoteDir = remoteDeployDir(token, reqId);
     const effectiveDeployMode = "license_only";
     const remoteDeployFlag = "--license-only";
 
@@ -1225,6 +1377,7 @@ app.post("/upgrade_license", async (req, res) => {
       product: path.basename(productPath),
     });
     await ensureRemoteDir({ ip, user, auth: sshAuth, sshPort: ssh_port, remoteDir, logContext });
+    stagedRemoteDir = remoteDir;
     const { localFiles: upgradeLicenseFiles } = await buildRemoteUploadFiles({
       tarballPath,
       productPath,
@@ -1268,6 +1421,38 @@ app.post("/upgrade_license", async (req, res) => {
       });
     }
 
+    // Commit the new keys/expiry only after the host accepted the new license, so a failed
+    // deploy never leaves the DB pointing at a license the edge does not have.
+    try {
+      await updateLicenseRowByIdGenerate({
+        id: rowId,
+        name,
+        ip,
+        user,
+        pass: pass || "",
+        sshPort: ssh_port,
+        machineId,
+        licenseContent,
+        pubKey,
+        privateKey,
+        durationDays,
+      });
+    } catch (dbErr) {
+      // Edge now runs the new license but the DB still has the old one: make this loud.
+      deployLog("error", reqId, `upgrade_license: deployed but DB update failed: ${dbErr.message}`, {
+        rowUuid,
+        machineId,
+        license_path: licenseFilePath,
+        ...sessionFields(logContext),
+      });
+      throw dbErr;
+    }
+    await writeHistory(
+      rowUuid,
+      `${lt} license upgraded (feature=${ltConfig.feature}, duration=${durationDays}d) for machine_id=${machineId} ip=${ip}`
+    );
+    deployLog("info", reqId, "upgrade_license DB row updated", { rowUuid, machineId });
+
     const [[expireRows]] = await dbPool.execute("SELECT expire_date FROM license WHERE uuid = ? LIMIT 1", [rowUuid]);
     const expireDateIso = licenseExpireToIso(expireRows?.expire_date);
 
@@ -1308,6 +1493,9 @@ app.post("/upgrade_license", async (req, res) => {
     });
     return res.status(200).json(responsePayload);
   } catch (error) {
+    if (stagedRemoteDir && sshAuth) {
+      await removeRemoteDeployDir({ ip, user, auth: sshAuth, sshPort: ssh_port, remoteDir: stagedRemoteDir, logContext });
+    }
     await appendSessionLog(ip, token, "upgrade_license_failed", { error: error.message, code: error.code });
     deployLog("error", reqId, `upgrade_license failed: ${error.message}`, {
       code: error.code,
@@ -1343,6 +1531,7 @@ app.post("/upgrade_version", async (req, res) => {
 
   let workDir;
   let sshAuth;
+  let stagedRemoteDir = null;
   try {
     sshAuth = await openSshAuth(req.body);
     try {
@@ -1382,7 +1571,7 @@ app.post("/upgrade_version", async (req, res) => {
     let rowUuid = "";
     let machineId = null;
     const [licRows] = await dbPool.execute(
-      "SELECT uuid, machine_id, expire_date FROM license WHERE token = ? LIMIT 1",
+      "SELECT id, uuid, machine_id, expire_date FROM license WHERE token = ? ORDER BY id DESC LIMIT 1",
       [token]
     );
     const licRow = licRows[0];
@@ -1390,8 +1579,8 @@ app.post("/upgrade_version", async (req, res) => {
       rowUuid = licRow.uuid;
       machineId = licRow.machine_id;
       await dbPool.execute(
-        `UPDATE license SET name = ?, ip = ?, user = ?, password = ?, ssh_port = ?, updated = CURRENT_TIMESTAMP WHERE token = ?`,
-        [name, ip, user, pass || "", Number(ssh_port), token]
+        `UPDATE license SET name = ?, ip = ?, user = ?, password = ?, ssh_port = ?, updated = CURRENT_TIMESTAMP WHERE id = ?`,
+        [name, ip, user, SSH_PASSWORD_NOT_STORED, Number(ssh_port), licRow.id]
       );
     }
 
@@ -1401,7 +1590,7 @@ app.post("/upgrade_version", async (req, res) => {
     });
 
     workDir = await fs.mkdtemp(path.join(os.tmpdir(), "deploy_license-upgrade-"));
-    const remoteDir = `${REMOTE_DEPLOY_PREFIX}_${safeRemoteTokenSegment(token)}`;
+    const remoteDir = remoteDeployDir(token, reqId);
     const remoteDeployFlag = "--version-only";
     const effectiveDeployMode = "version_only";
 
@@ -1411,6 +1600,7 @@ app.post("/upgrade_version", async (req, res) => {
       version: versionRow.version,
     });
     await ensureRemoteDir({ ip, user, auth: sshAuth, sshPort: ssh_port, remoteDir, logContext });
+    stagedRemoteDir = remoteDir;
     await removeRemoteDorianTarballs({ ip, user, auth: sshAuth, sshPort: ssh_port, remoteDir, logContext });
     await scpFilesToRemote({
       ip,
@@ -1487,6 +1677,9 @@ app.post("/upgrade_version", async (req, res) => {
     });
     return res.status(200).json(responsePayload);
   } catch (error) {
+    if (stagedRemoteDir && sshAuth) {
+      await removeRemoteDeployDir({ ip, user, auth: sshAuth, sshPort: ssh_port, remoteDir: stagedRemoteDir, logContext });
+    }
     await appendSessionLog(ip, token, "upgrade_version_failed", { error: error.message, code: error.code });
     deployLog("error", reqId, `upgrade_version failed: ${error.message}`, {
       code: error.code,
@@ -1557,6 +1750,7 @@ app.post("/create_server", async (req, res) => {
 
   let workDir;
   let sshAuth;
+  let stagedRemoteDir = null;
   try {
     sshAuth = await openSshAuth(req.body);
     await appendSessionLog(ip, token, "create_server_received", {
@@ -1588,6 +1782,9 @@ app.post("/create_server", async (req, res) => {
     }
 
     let rowUuid;
+    // DB writes for the license row run only after the remote deploy succeeds,
+    // so a failed deploy never leaves a row (or a re-bound token) behind.
+    let persistLicenseRow = async () => {};
     let machineId;
     let licenseContent;
     let pubKey;
@@ -1641,25 +1838,31 @@ app.post("/create_server", async (req, res) => {
       privateKey = await fs.readFile(privateKeyPath, "utf8");
 
       rowUuid = crypto.randomUUID();
-      await insertGeneratedLicenseRow({
-        uuid: rowUuid,
-        name,
-        ip,
-        user,
-        pass: pass || "",
-        sshPort: ssh_port,
-        machineId,
-        licenseContent,
-        pubKey,
-        privateKey,
-        token,
-        durationDays,
-      });
-      await writeHistory(
-        rowUuid,
-        `${lt} license generated (feature=${ltConfig.feature}, duration=${durationDays}d) for machine_id=${machineId} ip=${ip}`
-      );
-      deployLog("info", reqId, `${lt} license row inserted`, { rowUuid, machineId });
+      const generatedUuid = rowUuid;
+      const generatedMachineId = machineId;
+      const generatedLicense = licenseContent;
+      const generatedPubKey = pubKey;
+      const generatedPrivateKey = privateKey;
+      persistLicenseRow = async () => {
+        await insertGeneratedLicenseRow({
+          uuid: generatedUuid,
+          name,
+          ip,
+          user,
+          sshPort: ssh_port,
+          machineId: generatedMachineId,
+          licenseContent: generatedLicense,
+          pubKey: generatedPubKey,
+          privateKey: generatedPrivateKey,
+          token,
+          durationDays,
+        });
+        await writeHistory(
+          generatedUuid,
+          `${lt} license generated (feature=${ltConfig.feature}, duration=${durationDays}d) for machine_id=${generatedMachineId} ip=${ip}`
+        );
+        deployLog("info", reqId, `${lt} license row inserted`, { rowUuid: generatedUuid, machineId: generatedMachineId });
+      };
 
       workDir = await fs.mkdtemp(path.join(os.tmpdir(), `deploy_license-${lt}-`));
     } else {
@@ -1693,27 +1896,30 @@ app.post("/create_server", async (req, res) => {
         });
       }
 
-      await updateExistingLicenseConnection({
-        id: row.id,
-        name,
-        ip,
-        user,
-        pass: pass || "",
-        sshPort: ssh_port,
-        token,
-      });
+      const reusedRowId = row.id;
+      const reusedUuid = rowUuid;
+      persistLicenseRow = async () => {
+        await updateExistingLicenseConnection({
+          id: reusedRowId,
+          name,
+          ip,
+          user,
+          sshPort: ssh_port,
+          token,
+        });
+        await writeHistory(reusedUuid, `${lt} license reused (license_string match) for ip=${ip}`);
+      };
 
       workDir = await fs.mkdtemp(path.join(os.tmpdir(), `deploy_license-${lt}-reuse-`));
       licenseFilePath = path.join(workDir, "license.lic");
       publicKeyPath = path.join(workDir, "server_public_key.pem");
       await fs.writeFile(licenseFilePath, licenseContent, "utf8");
       await fs.writeFile(publicKeyPath, pubKey, "utf8");
-      await writeHistory(rowUuid, `${lt} license reused (license_string match) for ip=${ip}`);
     }
 
     let versionRow;
     try {
-      versionRow = await resolveDorianVersionRow(version_uuid);
+      versionRow = await resolveDorianVersionRow(version_uuid, req.body.os);
     } catch (e) {
       if (e.code === "NO_VERSION") {
         return res.status(500).json({ code: 5000, description: e.message });
@@ -1744,13 +1950,14 @@ app.post("/create_server", async (req, res) => {
       logContext,
     });
 
-    const remoteDir = `${REMOTE_DEPLOY_PREFIX}_${safeRemoteTokenSegment(token)}`;
+    const remoteDir = remoteDeployDir(token, reqId);
     deployLog("info", reqId, "remote deploy staging", {
       remoteDir,
       tarball: path.basename(tarballPath),
       product: path.basename(productPath),
     });
     await ensureRemoteDir({ ip, user, auth: sshAuth, sshPort: ssh_port, remoteDir, logContext });
+    stagedRemoteDir = remoteDir;
     const { localFiles: createServerFiles, deferGeodb } = await buildRemoteUploadFiles({
       tarballPath,
       productPath,
@@ -1799,6 +2006,19 @@ app.post("/create_server", async (req, res) => {
         warning: serviceDeployWarning,
         exitCode: remoteErr.code,
       });
+    }
+
+    try {
+      await persistLicenseRow();
+    } catch (dbErr) {
+      // The edge already has its license; without the row the panel cannot renew it.
+      deployLog("error", reqId, "DEPLOYED BUT LICENSE ROW NOT SAVED: fix the DB and re-run create_server", {
+        message: dbErr.message,
+        rowUuid,
+        machineId,
+        licenseFile: licenseFilePath,
+      });
+      throw dbErr;
     }
 
     if (deferGeodb) {
@@ -1863,6 +2083,9 @@ app.post("/create_server", async (req, res) => {
     });
     return res.status(200).json(responsePayload);
   } catch (error) {
+    if (stagedRemoteDir && sshAuth) {
+      await removeRemoteDeployDir({ ip, user, auth: sshAuth, sshPort: ssh_port, remoteDir: stagedRemoteDir, logContext });
+    }
     await appendSessionLog(ip, token, "create_server_failed", {
       error: error.message,
       code: error.code,
@@ -1919,24 +2142,40 @@ app.post("/create_server", async (req, res) => {
 app.post("/mint_site_entitlement", async (req, res) => {
   const reqId = req._reqId;
   const token = String(req.body?.token || "").trim();
-  const siteId = Number(req.body?.site_id);
+  const rawSiteId = req.body?.site_id;
+  const siteId =
+    typeof rawSiteId === "string" && /^[0-9]+$/.test(rawSiteId.trim()) ? Number(rawSiteId.trim()) : rawSiteId;
   const licenseKind = String(req.body?.license_kind || "SITE_OWN").trim().toUpperCase();
-  let expUnix = Number(req.body?.exp_unix);
-  if (!Number.isFinite(expUnix) || expUnix <= 0) {
-    expUnix = expUnixFromExpireDate(req.body?.expire_date);
-  }
   if (!token) {
     return res.status(400).json({ description: "token is required" });
   }
-  if (!Number.isFinite(siteId) || siteId <= 0) {
-    return res.status(400).json({ description: "site_id is required" });
+  if (!Number.isSafeInteger(siteId) || siteId <= 0) {
+    return res.status(400).json({ description: "site_id must be a positive integer" });
   }
   if (licenseKind !== "SITE_OWN" && licenseKind !== "SITE_PLATFORM") {
     return res.status(400).json({ description: "license_kind must be SITE_OWN or SITE_PLATFORM" });
   }
+
+  // Caller may ask for an earlier expiry (exp_unix or expire_date), never a later one.
+  let requestedExp = null;
+  const rawExp = req.body?.exp_unix;
+  if (rawExp != null && rawExp !== "" && Number(rawExp) !== 0) {
+    const n = Number(rawExp);
+    if (!Number.isSafeInteger(n) || n <= 0) {
+      return res.status(400).json({ description: "exp_unix must be a positive integer (unix seconds)" });
+    }
+    requestedExp = n;
+  } else if (req.body?.expire_date != null && req.body.expire_date !== "") {
+    const ms = Date.parse(String(req.body.expire_date));
+    if (!Number.isFinite(ms)) {
+      return res.status(400).json({ description: "expire_date is not a valid date" });
+    }
+    requestedExp = Math.floor(ms / 1000);
+  }
+
   try {
     const [rows] = await dbPool.execute(
-      "SELECT machine_id, private_key FROM license WHERE token = ? ORDER BY id DESC LIMIT 1",
+      "SELECT machine_id, private_key, expire_date FROM license WHERE token = ? ORDER BY id DESC LIMIT 1",
       [token]
     );
     if (!rows.length || !rows[0].private_key) {
@@ -1945,6 +2184,15 @@ app.post("/mint_site_entitlement", async (req, res) => {
     }
     const machineId = rows[0].machine_id;
     const privateKey = rows[0].private_key;
+    // Throws when the row has no expire_date: handled as a mint failure below.
+    const licenseExp = expUnixFromExpireDate(rows[0].expire_date);
+    const expUnix = requestedExp != null ? Math.min(requestedExp, licenseExp) : licenseExp;
+    if (requestedExp != null && requestedExp > licenseExp) {
+      deployLog("warn", reqId, "mint_site_entitlement: requested exp is after license expire_date; clamped", {
+        requestedExp,
+        licenseExp,
+      });
+    }
     const license = mintSiteToken({
       privateKeyPem: privateKey,
       machineId,
@@ -1973,11 +2221,28 @@ app.get("/health", (_req, res) => {
   res.status(200).json({ status: "ok" });
 });
 
-app.listen(PORT, () => {
+if (!API_KEY_DIGEST) {
+  const warning =
+    "LICENSE_SERVER_API_KEY is NOT set: the license API is UNAUTHENTICATED. Anyone who can reach " +
+    `${HOST || "0.0.0.0 (all interfaces)"}:${PORT} can deploy to hosts and mint licenses. ` +
+    "Set LICENSE_SERVER_API_KEY (and HOST=127.0.0.1 if the panel is local) and restart.";
+  console.warn("!".repeat(100));
+  deployLog("warn", null, warning, { event: "auth_disabled" });
+  console.warn("!".repeat(100));
+}
+
+const onListening = () => {
   deployLog("info", null, "deploy_license API listening", {
     event: "listening",
+    host: HOST || null,
     port: PORT,
+    api_key_auth: Boolean(API_KEY_DIGEST),
     geodb_url: GEODB_DOWNLOAD_URL,
     geodb_archive: GEODB_MMDB_TAR_GZ,
   });
-});
+};
+if (HOST) {
+  app.listen(PORT, HOST, onListening);
+} else {
+  app.listen(PORT, onListening);
+}
