@@ -20,11 +20,11 @@ A customer with several kinds of protection (hybrid) simply has several orders; 
 
 | Purpose | Customer provides | We set up | Licenses issued | Priced as |
 |---|---|---|---|---|
-| `site_own` — sites on own edge | 1+ edges (SSH access), N sites | Athens (L7) on each edge, optional Sparta (L4) per edge, the sites | Edge: `L7` or `Unified` (if L4 ticked). Site: `SITE_OWN` ×N | `EDGE_L7` per edge + `L4_ADDON` per edge with L4 + `SITE_OWN` ×N + `SETUP_FEE` per edge |
+| `site_own` — sites on own edge | 1+ edges (SSH access), N sites | Athens (L7) on each edge, optional Sparta (L4) per edge, the sites | Edge: `L7`, plus `L4` if L4 ticked. Site: `SITE_OWN` ×N | `EDGE_L7` per edge + `L4_ADDON` per edge with L4 + `SITE_OWN` ×N + `SETUP_FEE` per edge |
 | `site_platform` — sites on platform edge | N sites | Sites on Dorian platform edges | Site: `SITE_PLATFORM` ×N | `SITE_PLATFORM` ×N |
 | `edge` — edge protection | N edges (SSH access) | Sparta (L4) on each edge | Edge: `L4` ×N | `EDGE_L4` ×N + `SETUP_FEE` per edge |
-| `edge_site` — edge + sites | 1+ edges, N sites | L4 + L7 on each edge, the sites | Edge: `Unified`. Site: `SITE_OWN` ×N | `EDGE_L7` + `L4_ADDON` per edge + `SITE_OWN` ×N + `SETUP_FEE` per edge |
-| `addon` | any mix of new edges (choose L4/L7), new sites (own L7 edge or platform), L4 upgrades of own L7 edges | the additions | as above; an upgraded edge becomes `Unified` | same items, **prorated** |
+| `edge_site` — edge + sites | 1+ edges, N sites | L4 + L7 on each edge, the sites | Edge: `L4` + `L7`. Site: `SITE_OWN` ×N | `EDGE_L7` + `L4_ADDON` per edge + `SITE_OWN` ×N + `SETUP_FEE` per edge |
+| `addon` | any mix of new edges (choose L4/L7), new sites (own L7 edge or platform), L4 upgrades of own L7 edges | the additions | as above; an upgraded edge gets an `L4` license next to its `L7` one | same items, **prorated** |
 | `renewal` | licenses to renew | nothing | extends the selected licenses | full price per license for one period |
 
 Defaults are enforced server-side (`normalizeOrderDetails`): `edge` is always L4-only, `edge_site` always L4+L7, `site_own` always L7 with L4 optional, `site_platform` has no edges.
@@ -61,7 +61,7 @@ renewal orders: awaiting_payment ──paid──▶ active (licenses extended i
 - **Payment**: Admin records one or more payments (amount, bank reference, date). When paid total ≥ order total the order moves on.
 - **Approve** (Admin): picks a Dorian version per new edge and, for platform sites, the platform edges. Setup then runs in the background:
   1. Create each new edge (`performServerCreate`, owner = customer), clear its SSH secrets, issue the edge license.
-  2. Apply L4 upgrades (license-only reissue to `Unified`).
+  2. Apply L4 upgrades: add an `L4` license co-termed with the edge's `L7` license, and reissue the edge file as `unified`.
   3. Create each site on the customer's L7 edge(s) or on platform edges; issue the site license. Edge sync problems are recorded as warnings, not failures.
   4. Mark the order active and notify the customer.
   Each step records its result on the order (`serverId`, `siteId`, `upgradesDone`), so **retrying skips work already done**.
@@ -73,12 +73,13 @@ Every transition sends a panel notification (kind `order`) to the customer and, 
 
 ## 5. Licenses
 
-One row per protected object in `licenses` (unique on scope + target):
+One row per site, and **one row per layer** of an edge, in `licenses` (unique on scope + target + layer). An edge with both layers has an `L4` row and an `L7` row, each with its own period, status, renewal and cancellation:
 
 | Field | Values |
 |---|---|
 | scope | `server`, `site` |
-| kind | `L4`, `L7`, `Unified` (edges); `SITE_OWN`, `SITE_PLATFORM` (sites) |
+| layer | `l4`, `l7` (edges); empty (sites) |
+| kind | `L4`, `L7` (edges, matching the layer); `SITE_OWN`, `SITE_PLATFORM` (sites) |
 | period | `month`, `year` |
 | status | `active`, `past_due`, `expired`, `cancelled` |
 | current_period_end | end of the paid period |
@@ -86,6 +87,10 @@ One row per protected object in `licenses` (unique on scope + target):
 | cancel_at_period_end | customer asked not to renew (JSON `cancelAtPeriodEnd`) |
 
 The edge's own license file (deployed by Angelos) keeps working as before: its `license_type` and expiry are synced from the license row on creation, upgrade and renewal. Expiry in the signed file is the paid **period end**; the edge applies its own 14-day `past_due` grace. After setup the panel also calls `POST /API/license/deploy` and installs per-site files via `POST /API/license/sites` (see [PANEL_EDGE_LICENSE_INTEGRATION.md](../PANEL_EDGE_LICENSE_INTEGRATION.md)).
+
+Edge layers and the edge's license file: the license server still signs one file per edge with one `license_type` and one expiry. The panel issues it with the union of the edge's layer rows (both → `unified`) and the latest layer period end, and reissues it when a layer is added or renewed. An expired or cancelled layer locks that layer's configuration (423) but stays in the file, so its traffic keeps running, the same rule as a whole edge before. Writes that are not layer-specific (renaming the edge, assigning users) lock only when every layer has ended. Renewal price: an `L4` layer on an edge that also has `L7` renews at `L4_ADDON`; a lone `L4` edge at `EDGE_L4`.
+
+Rows from before the split were migrated on start: an `L4`/`L7` row kept its id and got its layer; a `Unified` row became the `L7` row (same id) plus a new `L4` row with the same owner, order, period, status and end, and the new row was added to any open renewal order for the old one.
 
 ### 5.1 Status timeline (hourly worker)
 
@@ -118,11 +123,11 @@ Customers can also renew manually from **Licensing** (single license or a multi-
 | Request | Rule |
 |---|---|
 | `POST /servers`, `POST /sites` | 402 — edges and sites come only from orders |
-| writes to `/servers/{id}/l4*`, Sparta via `/servers/{id}/service-control` | 402 unless the edge license is `L4` or `Unified` |
-| writes to `/servers/{id}/l7-guard`, Athens via `/servers/{id}/service-control` | 402 unless the edge license is `L7` or `Unified` |
+| writes to `/servers/{id}/l4*`, Sparta via `/servers/{id}/service-control` | 402 unless the edge has an `L4` license; 423 if that license is expired or cancelled |
+| writes to `/servers/{id}/l7-guard`, Athens via `/servers/{id}/service-control` | 402 unless the edge has an `L7` license; 423 if that license is expired or cancelled |
 | `PUT/PATCH /sites/{id}` changing the domain | 402 — a new domain is a new site (order it) |
 | `PUT/PATCH /sites/{id}` adding edges to a `SITE_PLATFORM` site | 402 — placement is done by the operator |
-| `PUT/PATCH /sites/{id}` adding edges to a `SITE_OWN` site | 402 unless each added edge holds the same customer's active `L7`/`Unified` license |
+| `PUT/PATCH /sites/{id}` adding edges to a `SITE_OWN` site | 402 unless each added edge holds the same customer's `L7` license (423 if it ended) |
 | any write to a server/site whose license is `expired` or `cancelled` | 423 `license_expired` |
 | `DELETE` of the object itself | always allowed |
 | changing an edge tier directly | Admin only (operator override, not billed) |
@@ -159,7 +164,7 @@ Each order site carries `origins: [{address, protocol}]` (1–16, host or IP wit
 
 ## 8. Migration from the tier model
 
-On first start with empty `orders` and `licenses` tables, existing edges get a server license from their `license_type` (`Trial` becomes `Unified`) and existing sites get a `SITE_OWN` license; the owner is the edge's lowest-id assigned user and the period end is the edge's current expiry. No orders are created for migrated licenses ("Migrated" in the Licensing table).
+On first start with empty `orders` and `licenses` tables, existing edges get one license per layer from their `license_type` (`L4` → L4, `L7` → L7, `Unified`/`Trial` → both) and existing sites get a `SITE_OWN` license; the owner is the edge's lowest-id assigned user and the period end is the edge's current expiry. No orders are created for migrated licenses ("Migrated" in the Licensing table).
 
 ---
 
